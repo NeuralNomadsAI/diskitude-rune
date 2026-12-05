@@ -1,6 +1,6 @@
 # diskitude-rune
 
-Fast cross-platform sunburst disk usage visualizer built in Rust with [Rune](https://github.com/anomalyco/rune), inspired by Evan Wallace's original 10 KB [Diskitude](https://madebyevan.com/diskitude/).
+Fast cross-platform sunburst disk usage visualizer built in Rust with [Rune](https://github.com/anomalyco/rune), inspired by Evan Wallace's original [Diskitude](https://madebyevan.com/diskitude/).
 
 ## Features
 
