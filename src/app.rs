@@ -46,7 +46,8 @@ struct QuickLocation {
 enum UpdateState {
     None,
     Available(updater::Update),
-    Installing,
+    /// Downloaded percentage.
+    Installing(u8),
     Installed,
     Failed(String),
 }
@@ -148,7 +149,7 @@ impl AppState {
 
     fn start_update(&mut self) {
         let Ok(mut state) = self.update.lock() else { return };
-        let UpdateState::Available(update) = std::mem::replace(&mut *state, UpdateState::Installing)
+        let UpdateState::Available(update) = std::mem::replace(&mut *state, UpdateState::Installing(0))
         else {
             return;
         };
@@ -156,7 +157,15 @@ impl AppState {
         let slot = Arc::clone(&self.update);
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let result = match updater::install(&update) {
+            let report = |percent| {
+                if let Ok(mut s) = slot.lock() {
+                    *s = UpdateState::Installing(percent);
+                }
+                if let Some(w) = &waker {
+                    w();
+                }
+            };
+            let result = match updater::install(&update, report) {
                 Ok(()) => UpdateState::Installed,
                 Err(e) => UpdateState::Failed(format!("Update to {} failed: {e}", update.version)),
             };
@@ -385,7 +394,7 @@ impl AppState {
                 self.error = Some(msg.clone());
                 3
             }
-            Ok(UpdateState::Installing) => 2,
+            Ok(UpdateState::Installing(p)) => 10 + p,
             Ok(UpdateState::Available(_)) => 1,
             _ => 0,
         };
@@ -683,8 +692,11 @@ fn update_button(s: &AppState) -> Option<El> {
             format!("Update to {}", u.version),
             |s, _| s.start_update(),
         )),
-        UpdateState::Installing | UpdateState::Installed => {
-            Some(text("Updating…").font(FONT_SMALL).color(colors::text_weak()).single_line())
+        UpdateState::Installing(p) => Some(
+            text(format!("Downloading {p}%")).font(FONT_SMALL).color(colors::text_weak()).single_line(),
+        ),
+        UpdateState::Installed => {
+            Some(text("Restarting…").font(FONT_SMALL).color(colors::text_weak()).single_line())
         }
         _ => None,
     }

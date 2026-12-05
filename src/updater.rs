@@ -57,23 +57,33 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
-/// Downloads `update` and swaps it in place of the running executable.
-pub fn install(update: &Update) -> Result<(), String> {
+/// Downloads `update` and swaps it in place of the running executable, reporting the
+/// downloaded percentage to `progress`.
+pub fn install(update: &Update, progress: impl Fn(u8)) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    replace_exe(&exe, &update.url, update.size)
+    replace_exe(&exe, &update.url, update.size, progress)
 }
 
-fn replace_exe(exe: &Path, url: &str, size: u64) -> Result<(), String> {
+fn replace_exe(exe: &Path, url: &str, size: u64, progress: impl Fn(u8)) -> Result<(), String> {
     let new = exe.with_extension("new.exe");
     let old = old_path(exe);
     let _ = std::fs::remove_file(&new);
 
-    let status = curl()
+    let mut child = curl()
         .args(["-fsSL", "--max-time", "600", "-o"])
         .arg(&new)
         .arg(url)
-        .status()
+        .spawn()
         .map_err(|e| format!("Cannot run curl: {e}"))?;
+    // curl writes the file as it arrives: its length is the progress.
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        let done = std::fs::metadata(&new).map_or(0, |m| m.len());
+        progress((done.saturating_mul(100) / size.max(1)).min(100) as u8);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    };
     if !status.success() {
         let _ = std::fs::remove_file(&new);
         return Err("Download failed".to_owned());
@@ -150,10 +160,10 @@ mod tests {
         std::fs::write(&src, b"MZnew-version").unwrap();
         let url = format!("file:///{}", src.display().to_string().replace('\\', "/"));
 
-        assert!(replace_exe(&exe, &url, 3).is_err(), "size mismatch must be refused");
+        assert!(replace_exe(&exe, &url, 3, |_| {}).is_err(), "size mismatch must be refused");
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZold");
 
-        replace_exe(&exe, &url, 13).unwrap();
+        replace_exe(&exe, &url, 13, |_| {}).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"MZnew-version");
         assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"MZold");
         let _ = std::fs::remove_dir_all(&dir);
