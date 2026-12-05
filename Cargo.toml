@@ -1,0 +1,54 @@
+[package]
+name = "diskitude-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Fast NTFS MFT sunburst disk usage visualizer built with Rune, inspired by Evan Wallace's 10 KB Diskitude"
+license = "MIT"
+repository = "https://github.com/NeuralNomadsAI/diskitude-rune"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba", default-features = false, features = ["embedded-fonts", "native-file-dialog"] }
+notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
+trash = "5.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba", default-features = false, features = ["wayland-csd-title", "x11"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
