@@ -22,3 +22,5 @@ cargo build --release
 ## License
 
 MIT
+
+<img width="1082" height="792" alt="image" src="https://github.com/user-attachments/assets/ee770d3a-61eb-4b0d-9066-1e437110252a" />
