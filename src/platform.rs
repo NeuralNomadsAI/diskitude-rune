@@ -193,6 +193,75 @@ pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     (ok != 0).then_some((free, total))
 }
 
+/// Returns the filesystem type name for the volume holding `path` (e.g. `"NTFS"`, `"ReFS"`,
+/// `"FAT32"`, `"exFAT"` on Windows), or `None` when unavailable.
+pub fn filesystem_name(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut vol_root = vec![0u16; 512];
+        // SAFETY: Valid NUL-terminated input and writable UTF-16 output buffer.
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) };
+        if ok == 0 {
+            return None;
+        }
+        let mut fs_buf = [0u16; 64];
+        // SAFETY: `vol_root` is NUL-terminated; optional outputs are null.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                vol_root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+        let name = String::from_utf16_lossy(&fs_buf[..len]);
+        (!name.is_empty()).then_some(name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// True when `path` is the root of a drive or mounted volume (so total used bytes on the volume
+/// are a meaningful progress denominator during a parallel walk).
+pub fn is_volume_root(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut comps = path.components();
+        matches!(
+            (comps.next(), comps.next(), comps.next()),
+            (Some(Component::Prefix(_)), Some(Component::RootDir), None)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        if path == Path::new("/") {
+            return true;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(cur), Some(parent)) = (std::fs::symlink_metadata(path), path.parent()) else {
+            return false;
+        };
+        std::fs::symlink_metadata(parent).is_ok_and(|p| p.dev() != cur.dev())
+    }
+}
+
 /// True when the current process runs with Administrator privileges (needed on Windows
 /// for direct raw NTFS `$MFT` reads).
 pub fn is_elevated() -> bool {

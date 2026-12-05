@@ -1,4 +1,4 @@
-//! Live mutable arena tree supporting progressive scanning, bulk Everything ingestion,
+//! Live mutable arena tree supporting progressive scanning, bulk MFT ingestion,
 //! and incremental real-time filesystem watch updates.
 
 use std::borrow::Cow;
@@ -221,6 +221,55 @@ impl LiveTree {
     pub fn finish_bulk(&mut self) {
         self.recompute_totals();
         self.version += 1;
+    }
+
+    /// Inserts a scanned directory's entries under `parent`, propagates their aggregate
+    /// byte/file totals once up to `ROOT`, bumps `version`, and returns `(child_id, name)`
+    /// for each newly added subdirectory to continue traversal.
+    pub fn add_dir_batch(
+        &mut self,
+        parent: NodeId,
+        entries: Vec<(OsString, u64, bool)>,
+    ) -> Vec<(NodeId, OsString)> {
+        if entries.is_empty() || !self.is_valid(parent) {
+            return Vec::new();
+        }
+        self.nodes.reserve(entries.len());
+        self.nodes[parent as usize].children.reserve(entries.len());
+
+        let mut subdirs = Vec::new();
+        let mut batch_bytes = 0u64;
+        let mut batch_files = 0u32;
+
+        for (name, size, is_dir) in entries {
+            let kind = if is_dir { Kind::Dir } else { Kind::File };
+            let own_size = if is_dir { 0 } else { size };
+            let files = u32::from(!is_dir);
+            let id = self.nodes.len() as NodeId;
+            if is_dir {
+                subdirs.push((id, name.clone()));
+            } else {
+                batch_bytes = batch_bytes.saturating_add(size);
+                batch_files = batch_files.saturating_add(1);
+            }
+            self.nodes.push(Node {
+                name: name.into_boxed_os_str(),
+                own_size,
+                size: own_size,
+                files,
+                parent,
+                children: Vec::new(),
+                kind,
+                removed: false,
+            });
+            self.nodes[parent as usize].children.push(id);
+        }
+
+        if batch_bytes > 0 || batch_files > 0 {
+            self.add_ancestors(parent, batch_bytes as i128, i64::from(batch_files));
+        }
+        self.version += 1;
+        subdirs
     }
 
     /// Recomputes `size` and `files` bottom-up from leaves across the entire tree.

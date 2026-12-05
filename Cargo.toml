@@ -3,17 +3,17 @@ name = "diskitude-rune"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Fast NTFS MFT sunburst disk usage visualizer built with Rune, inspired by Evan Wallace's 10 KB Diskitude"
+description = "Fast cross-platform sunburst disk usage visualizer built with Rune (NTFS MFT + parallel walk), inspired by Evan Wallace's 10 KB Diskitude"
 license = "MIT"
 repository = "https://github.com/NeuralNomadsAI/diskitude-rune"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba", default-features = false, features = ["embedded-fonts", "native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0", default-features = false, features = ["embedded-fonts", "native-file-dialog"] }
 notify = { version = "8.0", default-features = false, features = ["macos_fsevent"] }
 trash = "5.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba", default-features = false, features = ["wayland-csd-title", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0", default-features = false, features = ["wayland-csd-title", "x11"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -34,11 +34,11 @@ windows-sys = { version = "0.61", features = [
 winresource = "0.1"
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "1ad24d4c227bbc47f61a350c17f2f00e29f4e2ba" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "142de57f19a96067300e06afff8eb7a699977da0" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -1,4 +1,7 @@
-//! Background NTFS `$MFT` scan controller streaming live previews into [`LiveTree`].
+//! Background scan controller: direct NTFS `$MFT` when scanning a local NTFS volume with
+//! Administrator rights on Windows, with automatic fallback to the cross-platform parallel
+//! scanner (`FindFirstFileExW` on ReFS/FAT32/exFAT/network/non-admin Windows, `read_dir` +
+//! `st_blocks` on macOS/Linux). Both paths stream live updates into [`LiveTree`].
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -6,15 +9,17 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::mft::{self, MftError};
+use crate::platform;
 use crate::tree::LiveTree;
+use crate::walk;
 
-/// Live counters shared between the MFT scanner and the UI.
+/// Live counters shared between the active scanner and the UI.
 #[derive(Default)]
 pub struct Progress {
     pub files: AtomicU64,
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
-    /// `0` = starting; `1..=1000` = completion in permille.
+    /// `0` = indeterminate / starting; `1..=1000` = completion in permille.
     pub percent_permille: AtomicU32,
     pub current: Mutex<PathBuf>,
     cancel: AtomicBool,
@@ -42,13 +47,14 @@ impl Progress {
 
 #[derive(Debug)]
 pub struct ScanFinished {
+    pub method: String,
     pub elapsed: Duration,
     pub error: Option<String>,
     pub needs_admin: bool,
     pub cancelled: bool,
 }
 
-/// An active background MFT scan writing progressive previews and the final tree into `tree`.
+/// An active background scan writing progressive updates and the final tree into `tree`.
 pub struct Scan {
     pub root: PathBuf,
     pub tree: Arc<RwLock<LiveTree>>,
@@ -57,7 +63,8 @@ pub struct Scan {
 }
 
 impl Scan {
-    /// Starts scanning `root` via direct NTFS `$MFT` read on a background thread.
+    /// Starts scanning `root` on a background thread, picking `$MFT` automatically on
+    /// elevated Windows NTFS volumes and the parallel walker everywhere else.
     pub fn start(root: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let tree = Arc::new(RwLock::new(LiveTree::new(root.clone())));
         let progress = Arc::new(Progress::default());
@@ -71,15 +78,15 @@ impl Scan {
         let wake_bg = Arc::clone(&wake);
 
         std::thread::Builder::new()
-            .name("mft-scanner".into())
+            .name("diskitude-scanner".into())
             .spawn(move || {
-                let outcome = run_mft_scan(&root_bg, &tree_bg, &progress_bg, started, &*wake_bg);
+                let outcome = run_scan(&root_bg, &tree_bg, &progress_bg, started, &*wake_bg);
                 if let Ok(mut slot) = done_bg.lock() {
                     *slot = Some(outcome);
                 }
                 wake_bg();
             })
-            .expect("failed to spawn mft-scanner thread");
+            .expect("failed to spawn diskitude-scanner thread");
 
         Self { root, tree, progress, done }
     }
@@ -93,46 +100,111 @@ impl Scan {
     }
 }
 
-fn run_mft_scan(
+fn run_scan(
     root: &Path,
     tree: &Arc<RwLock<LiveTree>>,
     progress: &Progress,
     started: Instant,
     wake: &(dyn Fn() + Send + Sync),
 ) -> ScanFinished {
-    match mft::scan_mft(root, tree, progress, started, wake) {
+    let fs_name = platform::filesystem_name(root);
+    let mut needs_admin = false;
+
+    // Fast path: direct NTFS `$MFT` read on local Windows NTFS volumes.
+    #[cfg(windows)]
+    if fs_name.as_deref().is_some_and(|fs| fs.eq_ignore_ascii_case("NTFS")) {
+        match mft::scan_mft(root, tree, progress, started, wake) {
+            Ok(()) => {
+                return ScanFinished {
+                    method: "NTFS MFT".to_owned(),
+                    elapsed: started.elapsed(),
+                    error: None,
+                    needs_admin: false,
+                    cancelled: false,
+                };
+            }
+            Err(MftError::Cancelled) => {
+                return ScanFinished {
+                    method: "NTFS MFT".to_owned(),
+                    elapsed: started.elapsed(),
+                    error: None,
+                    needs_admin: false,
+                    cancelled: true,
+                };
+            }
+            Err(MftError::AccessDenied) => {
+                needs_admin = true;
+                reset_before_fallback(root, tree, progress);
+            }
+            Err(MftError::Unsupported | MftError::Failed) => {
+                reset_before_fallback(root, tree, progress);
+            }
+        }
+    }
+
+    // Universal path: parallel filesystem walk (ReFS, FAT32, exFAT, network, non-admin Windows,
+    // macOS, Linux).
+    let method = fs_name.unwrap_or_else(|| "Native".to_owned());
+    match walk::scan_parallel(root, tree, progress, started, wake) {
         Ok(()) => ScanFinished {
+            method,
             elapsed: started.elapsed(),
             error: None,
-            needs_admin: false,
+            needs_admin,
+            cancelled: progress.cancelled(),
+        },
+        Err(err) => ScanFinished {
+            method,
+            elapsed: started.elapsed(),
+            error: Some(err),
+            needs_admin,
             cancelled: false,
         },
-        Err(MftError::Cancelled) => ScanFinished {
-            elapsed: started.elapsed(),
-            error: None,
-            needs_admin: false,
-            cancelled: true,
-        },
-        Err(MftError::AccessDenied) => ScanFinished {
-            elapsed: started.elapsed(),
-            error: Some(format!(
-                "Administrator rights required to read NTFS $MFT on {}",
-                root.display()
-            )),
-            needs_admin: true,
-            cancelled: false,
-        },
-        Err(MftError::Unsupported) => ScanFinished {
-            elapsed: started.elapsed(),
-            error: Some(format!("{} is not on a local NTFS volume", root.display())),
-            needs_admin: false,
-            cancelled: false,
-        },
-        Err(MftError::Failed) => ScanFinished {
-            elapsed: started.elapsed(),
-            error: Some(format!("Could not read NTFS $MFT for {}", root.display())),
-            needs_admin: false,
-            cancelled: false,
-        },
+    }
+}
+
+#[cfg(windows)]
+fn reset_before_fallback(root: &Path, tree: &Arc<RwLock<LiveTree>>, progress: &Progress) {
+    progress.files.store(0, Relaxed);
+    progress.dirs.store(0, Relaxed);
+    progress.bytes.store(0, Relaxed);
+    progress.percent_permille.store(0, Relaxed);
+    if let Ok(mut cur) = progress.current.lock() {
+        cur.clear();
+    }
+    if let Ok(mut guard) = tree.write() {
+        guard.replace_from(LiveTree::new(root.to_path_buf()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_falls_back_to_parallel_walk_on_temp_folder() {
+        let root = std::env::temp_dir().join(format!("diskitude-rune-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/data.bin"), vec![1u8; 2048]).unwrap();
+
+        let scan = Scan::start(root.clone(), Arc::new(|| {}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let finished = loop {
+            if let Some(done) = scan.take_finished() {
+                break done;
+            }
+            assert!(Instant::now() < deadline, "scan timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!(finished.error.is_none(), "unexpected error: {:?}", finished.error);
+        assert!(!finished.cancelled);
+        assert!(!finished.method.is_empty());
+        let tree = scan.tree.read().unwrap();
+        assert_eq!(tree.node(LiveTree::ROOT).files, 1);
+        assert!(tree.node(LiveTree::ROOT).size >= 2048);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

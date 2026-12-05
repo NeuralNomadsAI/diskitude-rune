@@ -1,13 +1,14 @@
 # diskitude-rune
 
-Fast NTFS `$MFT` sunburst disk usage visualizer built in Rust with [Rune](https://github.com/anomalyco/rune), inspired by Evan Wallace's original 10 KB [Diskitude](https://madebyevan.com/diskitude/).
+Fast cross-platform sunburst disk usage visualizer built in Rust with [Rune](https://github.com/anomalyco/rune), inspired by Evan Wallace's original 10 KB [Diskitude](https://madebyevan.com/diskitude/).
 
 ## Features
 
-- Direct Windows NTFS `$MFT` scanning with progressive live sunburst rendering
-- Real-time filesystem watching (`ReadDirectoryChangesW`) updating sizes automatically
+- **Direct Windows NTFS `$MFT` scanning** with progressive live sunburst rendering
+- **Automatic cross-platform parallel scanner** (`FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH` on Windows ReFS, FAT32, exFAT, network shares, and non-elevated drives; `read_dir` + allocated block sizes with hardlink deduplication on macOS and Linux)
+- **Real-time filesystem watching** (`ReadDirectoryChangesW` / `FSEvents` / `inotify`) updating sizes automatically
 - Smooth zoom transitions, keyboard/pointer navigation, and context menu actions (open, reveal, copy path, move to trash)
-- Automatic UAC elevation manifest in release builds for direct `$MFT` access
+- Automatic UAC elevation manifest in Windows release builds so NTFS drives use `$MFT` immediately while non-NTFS drives fall back transparently
 
 ## Build & Run
 
@@ -15,7 +16,7 @@ Requires Rust `1.99.1` (pinned in `rust-toolchain.toml`).
 
 ```powershell
 cargo build --release
-.\target\release\diskitude-rune.exe C:\
+.\target\release\diskitude-rune.exe
 ```
 
 ## License

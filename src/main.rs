@@ -8,6 +8,7 @@ mod platform;
 mod scan;
 mod sunburst;
 mod tree;
+mod walk;
 mod watch;
 
 use std::path::PathBuf;

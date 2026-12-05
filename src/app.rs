@@ -1,5 +1,5 @@
 //! Diskitude-style Rune UI: dark rainbow sunburst, progressive live drawing,
-//! instant Everything acceleration, and real-time filesystem updates.
+//! direct NTFS `$MFT` acceleration with cross-platform parallel fallback, and live updates.
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -54,8 +54,8 @@ pub struct AppState {
     scan: Option<Scan>,
     watch: Option<LiveWatch>,
 
-    /// Duration of the latest completed MFT scan.
-    last_scan: Option<Duration>,
+    /// Method and duration of the latest completed scan (e.g. `"NTFS MFT"`, `"ReFS"`, `"Native"`).
+    last_scan: Option<(String, Duration)>,
     disk: Option<(u64, u64)>,
     error: Option<String>,
     needs_admin: bool,
@@ -84,7 +84,11 @@ impl AppState {
             quick.push(QuickLocation { path: home, label, disk });
         }
         for vol in platform::volumes() {
-            let label = vol.to_string_lossy().into_owned();
+            let base = vol.to_string_lossy().into_owned();
+            let label = match platform::filesystem_name(&vol) {
+                Some(fs) => format!("{base} ({fs})"),
+                None => base,
+            };
             let disk = platform::disk_space(&vol);
             quick.push(QuickLocation { path: vol, label, disk });
         }
@@ -145,7 +149,7 @@ impl AppState {
         self.tree = Some(Arc::new(RwLock::new(tree)));
         self.layout = Some(layout);
         self.view = LiveTree::ROOT;
-        self.last_scan = Some(Duration::from_millis(24));
+        self.last_scan = Some(("NTFS MFT".to_owned(), Duration::from_millis(24)));
         self.disk = Some((215_000_000_000, 1_000_000_000_000));
     }
 
@@ -183,7 +187,7 @@ impl AppState {
         self.tree = Some(Arc::new(RwLock::new(tree)));
         self.layout = Some(layout);
         self.view = LiveTree::ROOT;
-        self.last_scan = Some(Duration::from_millis(1840));
+        self.last_scan = Some(("NTFS MFT".to_owned(), Duration::from_millis(1840)));
         self.disk = Some((215_000_000_000, 1_000_000_000_000));
     }
 
@@ -329,7 +333,8 @@ impl AppState {
                 self.error = Some(err);
                 self.needs_admin = done.needs_admin;
             } else if !done.cancelled {
-                self.last_scan = Some(done.elapsed);
+                self.last_scan = Some((done.method, done.elapsed));
+                self.needs_admin = done.needs_admin;
                 if let Some(root) = root {
                     tx.set_title(format!("{} — {}", crate::TITLE, root.display()));
                     self.disk = platform::disk_space(&root);
@@ -547,7 +552,7 @@ fn top_bar(s: &AppState) -> El {
             )
             .child(toolbar_btn("btn-cancel", "Stop", |s, _| s.cancel_scan()));
     } else {
-        if let Some(elapsed) = s.last_scan {
+        if let Some((ref method, elapsed)) = s.last_scan {
             let ms = elapsed.as_millis();
             let dur = if ms < 1000 {
                 format!("{ms} ms")
@@ -556,9 +561,9 @@ fn top_bar(s: &AppState) -> El {
             };
             let live_active = s.watch.is_some();
             let badge_label = if live_active {
-                format!("MFT · {dur} · Live")
+                format!("{method} · {dur} · Live")
             } else {
-                format!("MFT · {dur}")
+                format!("{method} · {dur}")
             };
             right = right.child(
                 row()
