@@ -588,11 +588,12 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "diskitude-rune"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "notify",
  "rune",
+ "serde_json",
  "trash",
  "windows-sys 0.61.2",
  "winresource",

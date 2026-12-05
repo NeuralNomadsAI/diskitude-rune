@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use rune::file_dialog::FileDialogOptions;
@@ -19,6 +19,7 @@ use crate::platform;
 use crate::scan::Scan;
 use crate::sunburst::{self, Geometry, Hit, Item, Layout, ScanIndicator, Transition};
 use crate::tree::{LiveTree, NodeId};
+use crate::updater;
 use crate::watch::LiveWatch;
 
 const FONT_TITLE: TextStyle = TextStyle::new(22.0, 600.0);
@@ -42,11 +43,21 @@ struct QuickLocation {
     disk: Option<(u64, u64)>,
 }
 
+enum UpdateState {
+    None,
+    Available(updater::Update),
+    Installing,
+    Installed,
+    Failed(String),
+}
+
 pub struct AppState {
     initial_path: Option<PathBuf>,
     waker: Option<Waker>,
     quick: Vec<QuickLocation>,
     elevated: bool,
+    update: Arc<Mutex<UpdateState>>,
+    update_tag: u8,
 
     /// Live tree currently displayed (populated progressively during scan, then live-watched).
     tree: Option<Arc<RwLock<LiveTree>>>,
@@ -98,6 +109,8 @@ impl AppState {
             waker: None,
             quick,
             elevated: platform::is_elevated(),
+            update: Arc::new(Mutex::new(UpdateState::None)),
+            update_tag: 0,
             tree: None,
             tree_version: 0,
             scan: None,
@@ -117,10 +130,47 @@ impl AppState {
     }
 
     pub fn setup(&mut self, waker: Waker) {
-        self.waker = Some(waker);
+        self.waker = Some(waker.clone());
+        updater::cleanup();
+        let slot = Arc::clone(&self.update);
+        std::thread::spawn(move || {
+            if let Some(update) = updater::check()
+                && let Ok(mut s) = slot.lock()
+            {
+                *s = UpdateState::Available(update);
+                waker();
+            }
+        });
         if let Some(path) = self.initial_path.take() {
             self.start_scan(path);
         }
+    }
+
+    fn start_update(&mut self) {
+        let Ok(mut state) = self.update.lock() else { return };
+        let UpdateState::Available(update) = std::mem::replace(&mut *state, UpdateState::Installing)
+        else {
+            return;
+        };
+        drop(state);
+        let slot = Arc::clone(&self.update);
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = match updater::install(&update) {
+                Ok(()) => UpdateState::Installed,
+                Err(e) => UpdateState::Failed(format!("Update to {} failed: {e}", update.version)),
+            };
+            if let Ok(mut s) = slot.lock() {
+                *s = result;
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn current_root(&self) -> Option<PathBuf> {
+        self.tree.as_ref().and_then(|t| t.read().ok()).map(|t| t.root_path().to_path_buf())
     }
 
     /// Demo scene for headless `--snap` and automated UI tests.
@@ -323,6 +373,27 @@ impl AppState {
         self.clock = t;
         let mut changed = false;
 
+        // 0. Self-update: relaunch once installed, surface failures, redraw on new state.
+        let update_tag = match self.update.lock().as_deref() {
+            Ok(UpdateState::Installed) => {
+                if platform::relaunch(self.current_root().as_deref(), false) {
+                    std::process::exit(0);
+                }
+                4
+            }
+            Ok(UpdateState::Failed(msg)) => {
+                self.error = Some(msg.clone());
+                3
+            }
+            Ok(UpdateState::Installing) => 2,
+            Ok(UpdateState::Available(_)) => 1,
+            _ => 0,
+        };
+        if update_tag != self.update_tag {
+            self.update_tag = update_tag;
+            changed = true;
+        }
+
         // 1. Check if active scan finished.
         let finished = self.scan.as_ref().and_then(Scan::take_finished);
         if let Some(done) = finished {
@@ -515,15 +586,14 @@ fn top_bar(s: &AppState) -> El {
     // Right side: MFT / live badge + refresh/stop (and Admin relaunch only if unelevated dev run).
     let mut right = row().items_center().gap(6.0);
 
+    if let Some(btn) = update_button(s) {
+        right = right.child(btn);
+    }
+
     #[cfg(windows)]
     if !s.elevated && s.needs_admin {
         right = right.child(toolbar_btn("btn-mft-admin", "Relaunch as Admin", |s, _| {
-            let root = s
-                .tree
-                .as_ref()
-                .and_then(|t| t.read().ok())
-                .map(|t| t.root_path().to_path_buf());
-            if platform::relaunch_as_admin(root.as_deref()) {
+            if platform::relaunch(s.current_root().as_deref(), true) {
                 std::process::exit(0);
             }
         }));
@@ -605,14 +675,30 @@ fn top_bar(s: &AppState) -> El {
         .child(right)
 }
 
+/// "Update to x.y.z" while a newer release is available, "Updating…" while it installs.
+fn update_button(s: &AppState) -> Option<El> {
+    match &*s.update.lock().ok()? {
+        UpdateState::Available(u) => Some(toolbar_btn(
+            "btn-update",
+            format!("Update to {}", u.version),
+            |s, _| s.start_update(),
+        )),
+        UpdateState::Installing | UpdateState::Installed => {
+            Some(text("Updating…").font(FONT_SMALL).color(colors::text_weak()).single_line())
+        }
+        _ => None,
+    }
+}
+
 fn toolbar_btn(
     key: &'static str,
-    label: &'static str,
+    label: impl Into<String>,
     on_click: impl Fn(&mut AppState, &mut Tx) + 'static,
 ) -> El {
+    let label: String = label.into();
     el().key(key)
         .role("button")
-        .label(label)
+        .label(label.clone())
         .h(28.0)
         .px(10.0)
         .center()
@@ -717,7 +803,7 @@ fn start_screen(s: &AppState) -> El {
             .hover(colors::panel_hover())
             .cursor(Cursor::Pointer)
             .on_press(|_: &mut AppState| {
-                if platform::relaunch_as_admin(None) {
+                if platform::relaunch(None, true) {
                     std::process::exit(0);
                 }
             })
@@ -728,6 +814,10 @@ fn start_screen(s: &AppState) -> El {
                     .single_line(),
             );
         actions = actions.child(admin_btn);
+    }
+
+    if let Some(btn) = update_button(s) {
+        actions = actions.child(btn);
     }
 
     let mut content = col()

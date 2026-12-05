@@ -144,7 +144,7 @@ fn run_scan(
 
     // Universal path: parallel filesystem walk (ReFS, FAT32, exFAT, network, non-admin Windows,
     // macOS, Linux).
-    let method = fs_name.unwrap_or_else(|| "Native".to_owned());
+    let method = format!("{} walk", fs_name.as_deref().unwrap_or("Native"));
     match walk::scan_parallel(root, tree, progress, started, wake) {
         Ok(()) => ScanFinished {
             method,

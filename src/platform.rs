@@ -330,9 +330,9 @@ fn quote_win32_arg(raw: &str) -> String {
     out
 }
 
-/// Relaunches the current executable elevated via Windows UAC (`runas`), optionally passing
-/// `path` so the elevated instance opens straight onto the same folder.
-pub fn relaunch_as_admin(path: Option<&Path>) -> bool {
+/// Relaunches the current executable (elevated via UAC `runas` when `as_admin`), optionally
+/// passing `path` so the new instance opens straight onto the same folder.
+pub fn relaunch(path: Option<&Path>, as_admin: bool) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -343,7 +343,7 @@ pub fn relaunch_as_admin(path: Option<&Path>) -> bool {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
-        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let verb: Vec<u16> = if as_admin { "runas\0" } else { "open\0" }.encode_utf16().collect();
         let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
         let params: Option<Vec<u16>> = path.map(|p| {
             let arg = quote_win32_arg(&p.to_string_lossy());
@@ -365,7 +365,7 @@ pub fn relaunch_as_admin(path: Option<&Path>) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = path;
+        let _ = (path, as_admin);
         false
     }
 }

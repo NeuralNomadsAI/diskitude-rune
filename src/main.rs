@@ -8,6 +8,7 @@ mod platform;
 mod scan;
 mod sunburst;
 mod tree;
+mod updater;
 mod walk;
 mod watch;
 
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 
 use rune::AppSpec;
 
-pub const TITLE: &str = "diskitude-rune 0.1";
+pub const TITLE: &str = "diskitude-rune 0.2";
 
 fn initial_cli_path() -> Option<PathBuf> {
     rune::extra_args()
