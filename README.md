@@ -8,7 +8,7 @@ Fast cross-platform sunburst disk usage visualizer built in Rust with [Rune](htt
 - **Automatic cross-platform parallel scanner** (`FindFirstFileExW` with `FIND_FIRST_EX_LARGE_FETCH` on Windows ReFS, FAT32, exFAT, network shares, and non-elevated drives; `read_dir` + allocated block sizes with hardlink deduplication on macOS and Linux)
 - **Real-time filesystem watching** (`ReadDirectoryChangesW` / `FSEvents` / `inotify`) updating sizes automatically
 - Smooth zoom transitions, keyboard/pointer navigation, and context menu actions (open, reveal, copy path, move to trash)
-- Automatic UAC elevation manifest in Windows release builds so NTFS drives use `$MFT` immediately while non-NTFS drives fall back transparently
+- Windows release builds ask administrators for elevation so NTFS drives use `$MFT` immediately; standard users start without a prompt and get the parallel scanner
 
 ## Build & Run
 

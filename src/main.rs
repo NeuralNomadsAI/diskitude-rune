@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use rune::AppSpec;
 
-pub const TITLE: &str = "diskitude-rune 0.3";
+pub const TITLE: &str = "diskitude-rune 0.4";
 
 fn initial_cli_path() -> Option<PathBuf> {
     rune::extra_args()
