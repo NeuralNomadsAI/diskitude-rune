@@ -1,6 +1,6 @@
 //! Direct NTFS Master File Table (`$MFT`) scanner for Windows (WizTree-grade speed).
 //!
-//! Reads `$MFT` extents sequentially in multi-megabyte chunks directly from `\\.\X:`,
+//! Reads `$MFT` extents in order, several multi-megabyte chunks at a time, directly from `\\.\X:`,
 //! parsing file names, parent references, and exact `$DATA` sizes without per-file OS
 //! syscalls. Requires Administrator privileges; returns [`MftError::AccessDenied`] when
 //! unprivileged so the caller can fall back and offer optional UAC elevation.
@@ -33,7 +33,8 @@ mod parser {
 
     const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
     const ATTR_FILE_NAME: u32 = 0x30;
-    const ATTR_DATA: u32 = 0x80;
+    pub const ATTR_DATA: u32 = 0x80;
+    pub const ATTR_BITMAP: u32 = 0xB0;
     const ATTR_END: u32 = 0xFFFF_FFFF;
 
     /// Flat, cache-friendly MFT record table indexed directly by MFT record number.
@@ -485,9 +486,9 @@ mod parser {
         true
     }
 
-    /// Extracts `(start_vcn, Vec<(lcn, clusters)>)` for every non-resident unnamed `$DATA`
-    /// attribute in an already-fixed-up MFT record (used for `$MFT` Record #0 and its extensions).
-    pub fn extract_data_runs(buf: &[u8]) -> Vec<(u64, Vec<(u64, u64)>)> {
+    /// Extracts `(start_vcn, Vec<(lcn, clusters)>)` for every non-resident unnamed attribute of
+    /// type `want` in an already-fixed-up MFT record (used for `$MFT` Record #0 and its extensions).
+    pub fn extract_runs(buf: &[u8], want: u32) -> Vec<(u64, Vec<(u64, u64)>)> {
         let mut out = Vec::new();
         if buf.len() < 48 || &buf[0..4] != b"FILE" {
             return out;
@@ -504,7 +505,7 @@ mod parser {
             }
             let non_resident = buf[off + 8];
             let name_len = buf[off + 9];
-            if attr_type == ATTR_DATA && non_resident != 0 && name_len == 0 && off + 34 <= buf.len()
+            if attr_type == want && non_resident != 0 && name_len == 0 && off + 34 <= buf.len()
             {
                 let start_vcn = read_u64(buf, off + 16);
                 let run_off = off + u16::from_le_bytes([buf[off + 32], buf[off + 33]]) as usize;
@@ -518,49 +519,101 @@ mod parser {
         out
     }
 
-    /// Extracts unique extension record numbers that hold unnamed `$DATA` attributes from a
-    /// resident `$ATTRIBUTE_LIST` (`0x20`) in Record #0 (when `$MFT` is heavily fragmented).
-    pub fn extract_attr_list_data_records(buf: &[u8]) -> Vec<u64> {
-        let mut out = Vec::new();
+    /// Where Record #0 keeps its `$ATTRIBUTE_LIST` (`0x20`), present when `$MFT` is fragmented.
+    #[derive(Debug, PartialEq)]
+    pub enum AttrList {
+        Inline(Vec<u8>),
+        /// Outgrew the record: `(lcn, clusters)` extents and the length in bytes.
+        OnDisk(Vec<(u64, u64)>, usize),
+    }
+
+    pub fn extract_attr_list(buf: &[u8]) -> Option<AttrList> {
         if buf.len() < 48 || &buf[0..4] != b"FILE" {
-            return out;
+            return None;
         }
         let mut off = u16::from_le_bytes([buf[0x14], buf[0x15]]) as usize;
-        while off + 8 <= buf.len() {
+        while off + 24 <= buf.len() {
             let attr_type = read_u32(buf, off);
-            if attr_type == ATTR_END {
-                break;
-            }
             let attr_len = read_u32(buf, off + 4) as usize;
-            if attr_len < 16 || off + attr_len > buf.len() {
-                break;
+            if attr_type == ATTR_END || attr_len < 24 || off + attr_len > buf.len() {
+                return None;
             }
-            let non_resident = buf[off + 8];
-            if attr_type == ATTR_ATTRIBUTE_LIST && non_resident == 0 && off + 24 <= buf.len() {
-                let content_off =
-                    off + u16::from_le_bytes([buf[off + 20], buf[off + 21]]) as usize;
-                let content_len = read_u32(buf, off + 16) as usize;
-                let end = (content_off + content_len).min(off + attr_len);
-                let mut cur = content_off;
-                while cur + 26 <= end {
-                    let entry_type = read_u32(buf, cur);
-                    let entry_len = u16::from_le_bytes([buf[cur + 4], buf[cur + 5]]) as usize;
-                    let entry_name_len = buf[cur + 6];
-                    if entry_len < 26 || cur + entry_len > end {
-                        break;
-                    }
-                    if entry_type == ATTR_DATA && entry_name_len == 0 {
-                        let rec_ref = read_u64(buf, cur + 16) & 0x0000_FFFF_FFFF_FFFF;
-                        if rec_ref != 0 && !out.contains(&rec_ref) {
-                            out.push(rec_ref);
-                        }
-                    }
-                    cur += entry_len;
+            if attr_type == ATTR_ATTRIBUTE_LIST {
+                let attr = &buf[off..off + attr_len];
+                let u16_at = |at: usize| u16::from_le_bytes([attr[at], attr[at + 1]]) as usize;
+                if attr[8] == 0 {
+                    let start = u16_at(20);
+                    let end = start.saturating_add(read_u32(attr, 16) as usize).min(attr_len);
+                    return attr.get(start..end).map(|list| AttrList::Inline(list.to_vec()));
                 }
+                if attr_len < 56 {
+                    return None;
+                }
+                let runs = decode_data_runs(attr.get(u16_at(32)..)?);
+                return Some(AttrList::OnDisk(runs, read_u64(attr, 48) as usize));
             }
             off += attr_len;
         }
+        None
+    }
+
+    /// Unique record numbers named by the content of an `$ATTRIBUTE_LIST`, other than Record #0.
+    pub fn attr_list_records(list: &[u8]) -> Vec<u64> {
+        let mut out = Vec::new();
+        let mut cur = 0usize;
+        while cur + 26 <= list.len() {
+            let entry_len = u16::from_le_bytes([list[cur + 4], list[cur + 5]]) as usize;
+            if entry_len < 26 || cur + entry_len > list.len() {
+                break;
+            }
+            let rec_ref = read_u64(list, cur + 16) & 0x0000_FFFF_FFFF_FFFF;
+            if rec_ref != 0 && !out.contains(&rec_ref) {
+                out.push(rec_ref);
+            }
+            cur += entry_len;
+        }
         out
+    }
+
+    /// One read of the table: where, how many bytes, and the number of the first record there.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Piece {
+        pub offset: u64,
+        pub bytes: usize,
+        pub first_record: usize,
+    }
+
+    /// Largest [`Piece`].
+    pub const PIECE_BYTES: u64 = 2 << 20;
+
+    /// Cuts the table into reads, leaving out stretches where `used` (one bit per record) is empty.
+    /// `None` when `runs` do not cover all `total` records: a partial result would pass for a
+    /// complete one.
+    pub fn plan_pieces(
+        runs: &[(u64, u64)],
+        cluster_size: u64,
+        record_size: u64,
+        total: usize,
+        used: &[u8],
+    ) -> Option<Vec<Piece>> {
+        let mut out = Vec::new();
+        let mut record = 0usize;
+        for &(lcn, clusters) in runs {
+            let start = lcn.checked_mul(cluster_size)?;
+            let len = clusters.checked_mul(cluster_size)?;
+            let mut at = 0u64;
+            while at < len && record < total {
+                let bytes = (len - at).min(PIECE_BYTES);
+                let count = (bytes / record_size) as usize;
+                let map = record / 8..(record + count).div_ceil(8);
+                if used.get(map).is_none_or(|bits| bits.iter().any(|&b| b != 0)) {
+                    out.push(Piece { offset: start + at, bytes: bytes as usize, first_record: record });
+                }
+                at += bytes;
+                record += count;
+            }
+        }
+        (record >= total).then_some(out)
     }
 
     /// Decodes NTFS variable-length runlist bytes into `(lcn, cluster_count)` extents.
@@ -628,6 +681,7 @@ mod parser {
 
 #[cfg(windows)]
 mod imp {
+    use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::path::{Path, PathBuf};
     use std::ptr;
     use std::sync::atomic::Ordering::Relaxed;
@@ -635,19 +689,25 @@ mod imp {
     use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, GENERIC_READ, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_BEGIN, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetVolumeInformationW, OPEN_EXISTING, ReadFile, SetFilePointerEx,
+        CreateFileW, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW, OPEN_EXISTING, ReadFile,
+        SetFilePointerEx,
     };
-    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Ioctl::{
         FSCTL_GET_NTFS_FILE_RECORD, FSCTL_GET_NTFS_VOLUME_DATA,
     };
+    use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::MftError;
-    use super::parser::{MftTable, extract_attr_list_data_records, extract_data_runs};
+    use super::parser::{
+        ATTR_BITMAP, ATTR_DATA, AttrList, MftTable, PIECE_BYTES, Piece, attr_list_records,
+        extract_attr_list, extract_runs, plan_pieces,
+    };
     use crate::scan::Progress;
     use crate::tree::LiveTree;
 
@@ -683,6 +743,151 @@ mod imp {
                 unsafe { CloseHandle(self.0) };
             }
         }
+    }
+
+    /// Reads in flight at once: a single one leaves an SSD idle most of the time.
+    const DEPTH: usize = 8;
+
+    struct Slot {
+        request: OVERLAPPED,
+        buf: *mut u8,
+        started: bool,
+    }
+
+    /// Reads pieces of a volume in order, several ahead of the caller, bypassing the file cache.
+    struct ReadAhead {
+        handle: VolumeHandle,
+        /// Boxed: Windows holds pointers to the requests while they run.
+        slots: Box<[Slot]>,
+        pieces: Vec<Piece>,
+        sent: usize,
+        done: usize,
+    }
+
+    /// Unbuffered reads need sector-aligned memory; a page covers every sector size.
+    const BUF_LAYOUT: Layout = match Layout::from_size_align(PIECE_BYTES as usize, 4096) {
+        Ok(layout) => layout,
+        Err(_) => panic!("valid layout"),
+    };
+
+    impl ReadAhead {
+        fn new(dev_path: &[u16], pieces: Vec<Piece>) -> Option<Self> {
+            let handle = open_volume(dev_path, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING).ok()?;
+            let mut ahead =
+                Self { handle, slots: Box::new([]), pieces, sent: 0, done: 0 };
+            let mut slots = Vec::with_capacity(DEPTH);
+            for _ in 0..DEPTH {
+                // SAFETY: An all-zero OVERLAPPED is valid, and BUF_LAYOUT is not empty.
+                let mut slot = unsafe {
+                    Slot { request: std::mem::zeroed(), buf: alloc_zeroed(BUF_LAYOUT), started: false }
+                };
+                // SAFETY: Unnamed manual-reset event with default security.
+                slot.request.hEvent = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+                slots.push(slot);
+            }
+            ahead.slots = slots.into_boxed_slice();
+            if ahead.slots.iter().any(|s| s.buf.is_null() || s.request.hEvent.is_null()) {
+                return None;
+            }
+            while ahead.sent < ahead.pieces.len().min(DEPTH) {
+                ahead.send();
+            }
+            Some(ahead)
+        }
+
+        fn send(&mut self) {
+            let piece = self.pieces[self.sent];
+            let slot = &mut self.slots[self.sent % DEPTH];
+            // SAFETY: The slot's previous request has ended. Its request and buffer live on the heap
+            // until `drop`, which waits for this read.
+            slot.started = unsafe {
+                let event = slot.request.hEvent;
+                slot.request = std::mem::zeroed();
+                slot.request.hEvent = event;
+                slot.request.Anonymous.Anonymous.Offset = piece.offset as u32;
+                slot.request.Anonymous.Anonymous.OffsetHigh = (piece.offset >> 32) as u32;
+                ReadFile(self.handle.0, slot.buf, piece.bytes as u32, ptr::null_mut(), &mut slot.request) != 0
+                    || GetLastError() == ERROR_IO_PENDING
+            };
+            self.sent += 1;
+        }
+
+        /// Waits for a started request; the number of bytes read, or `None` on failure.
+        fn wait(&mut self, index: usize) -> Option<usize> {
+            let slot = &mut self.slots[index % DEPTH];
+            let mut got = 0u32;
+            // SAFETY: The request was started on this handle.
+            let ok = slot.started
+                && unsafe { GetOverlappedResult(self.handle.0, &slot.request, &mut got, 1) != 0 };
+            ok.then_some(got as usize)
+        }
+
+        /// The next piece's content, or `None` at the end or on a failed read.
+        fn next(&mut self) -> Option<&mut [u8]> {
+            // The buffer handed out last is free again.
+            if self.done > 0 && self.sent < self.pieces.len() {
+                self.send();
+            }
+            if self.done == self.sent {
+                return None;
+            }
+            let index = self.done;
+            let got = self.wait(index);
+            self.done += 1;
+            if got != Some(self.pieces[index].bytes) {
+                return None;
+            }
+            // SAFETY: The read ended and filled this many bytes; `&mut self` keeps the slot unused.
+            Some(unsafe {
+                std::slice::from_raw_parts_mut(self.slots[index % DEPTH].buf, self.pieces[index].bytes)
+            })
+        }
+    }
+
+    impl Drop for ReadAhead {
+        fn drop(&mut self) {
+            // The buffers belong to the disk until every request has ended.
+            // SAFETY: Valid handle; null cancels all of its requests.
+            unsafe { CancelIoEx(self.handle.0, ptr::null()) };
+            for index in self.done..self.sent {
+                self.wait(index);
+            }
+            for slot in &self.slots {
+                // SAFETY: Allocated and created in `new`, and no longer in use.
+                unsafe {
+                    if !slot.buf.is_null() {
+                        dealloc(slot.buf, BUF_LAYOUT);
+                    }
+                    if !slot.request.hEvent.is_null() {
+                        CloseHandle(slot.request.hEvent);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_volume(dev_path: &[u16], flags: u32) -> Result<VolumeHandle, MftError> {
+        // SAFETY: NUL-terminated UTF-16 device path.
+        let handle = unsafe {
+            CreateFileW(
+                dev_path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                flags,
+                ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            return Ok(VolumeHandle(handle));
+        }
+        // SAFETY: Reads this thread's last error.
+        Err(if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            MftError::AccessDenied
+        } else {
+            MftError::Failed
+        })
     }
 
     fn extract_drive_and_rel(root: &Path) -> Option<(char, PathBuf)> {
@@ -750,6 +955,28 @@ mod imp {
         Some(out[12..12 + rec_len].to_vec())
     }
 
+    /// Reads whole clusters from the volume.
+    fn read_clusters(handle: HANDLE, runs: &[(u64, u64)], cluster_size: u64) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for &(lcn, clusters) in runs {
+            // An attribute list is at most 256 KB; anything much larger is damage.
+            let len = clusters.checked_mul(cluster_size).filter(|&len| len <= 16 << 20)? as usize;
+            let mut buf = vec![0u8; len];
+            let mut got = 0u32;
+            let offset = lcn.checked_mul(cluster_size)? as i64;
+            // SAFETY: Valid volume handle and a buffer of `len` bytes.
+            let ok = unsafe {
+                SetFilePointerEx(handle, offset, ptr::null_mut(), FILE_BEGIN) != 0
+                    && ReadFile(handle, buf.as_mut_ptr(), len as u32, &mut got, ptr::null_mut()) != 0
+            };
+            if !ok || got as usize != len {
+                return None;
+            }
+            out.extend_from_slice(&buf);
+        }
+        Some(out)
+    }
+
     /// Scans `root` by reading the raw NTFS `$MFT` directly and populating `tree`.
     pub fn scan_mft(
         root: &Path,
@@ -768,27 +995,7 @@ mod imp {
             .chain(std::iter::once(0))
             .collect();
 
-        // SAFETY: NUL-terminated UTF-16 device path.
-        let raw_handle = unsafe {
-            CreateFileW(
-                dev_path.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_SEQUENTIAL_SCAN,
-                ptr::null_mut(),
-            )
-        };
-        if raw_handle == INVALID_HANDLE_VALUE {
-            let err = unsafe { GetLastError() };
-            return Err(if err == ERROR_ACCESS_DENIED {
-                MftError::AccessDenied
-            } else {
-                MftError::Failed
-            });
-        }
-        let handle = VolumeHandle(raw_handle);
+        let handle = open_volume(&dev_path, 0)?;
 
         let mut vol = NtfsVolumeData::default();
         let mut returned = 0u32;
@@ -816,40 +1023,42 @@ mod imp {
         let cluster_size = vol.bytes_per_cluster as u64;
         let record_size = vol.bytes_per_file_record_segment as usize;
         let total_records = (vol.mft_valid_data_length as u64 / record_size as u64) as usize;
-        if total_records == 0 {
+        // Clusters smaller than a record can cut one in two; no disk is formatted that way by default.
+        if total_records == 0 || cluster_size < record_size as u64 {
             return Err(MftError::Failed);
         }
 
         // Fetch Record #0 ($MFT itself) to get the exact physical extents of $MFT on disk.
         let rec0 = get_file_record(handle.0, 0, record_size).ok_or(MftError::Failed)?;
-        let mut vcn_runs = extract_data_runs(&rec0);
-        for ext_rec in extract_attr_list_data_records(&rec0) {
-            if let Some(ext_buf) = get_file_record(handle.0, ext_rec, record_size) {
-                vcn_runs.extend(extract_data_runs(&ext_buf));
+        let attr_list = match extract_attr_list(&rec0) {
+            Some(AttrList::Inline(list)) => list,
+            Some(AttrList::OnDisk(runs, len)) => {
+                let mut list =
+                    read_clusters(handle.0, &runs, cluster_size).ok_or(MftError::Failed)?;
+                list.truncate(len);
+                list
             }
+            None => Vec::new(),
+        };
+        let mut own_records = vec![rec0];
+        for number in attr_list_records(&attr_list) {
+            own_records.extend(get_file_record(handle.0, number, record_size));
         }
-        vcn_runs.sort_by_key(|(start_vcn, _)| *start_vcn);
-
-        let mut extents: Vec<(u64, u64)> = Vec::new();
-        for (_, runs) in vcn_runs {
-            extents.extend(runs);
-        }
-        if extents.is_empty() {
-            // Fallback single contiguous extent if Record #0 runs weren't decoded.
-            let clusters = (vol.mft_valid_data_length as u64).div_ceil(cluster_size);
-            extents.push((vol.mft_start_lcn as u64, clusters));
-        }
+        let extents = |want: u32| -> Vec<(u64, u64)> {
+            let mut runs: Vec<_> = own_records.iter().flat_map(|r| extract_runs(r, want)).collect();
+            runs.sort_by_key(|(start_vcn, _)| *start_vcn);
+            runs.into_iter().flat_map(|(_, runs)| runs).collect()
+        };
+        // Which records are in use. Without it, everything is read.
+        let used = read_clusters(handle.0, &extents(ATTR_BITMAP), cluster_size).unwrap_or_default();
+        let pieces =
+            plan_pieces(&extents(ATTR_DATA), cluster_size, record_size as u64, total_records, &used)
+                .ok_or(MftError::Failed)?;
+        let mut ahead = ReadAhead::new(&dev_path, pieces.clone()).ok_or(MftError::Failed)?;
 
         // Allocate flat dense MFT table (zero HashMap, minimal RAM even for 7M+ files).
         let mut table = MftTable::with_capacity(total_records);
 
-        // 8 MiB sequential read buffer aligned to both cluster_size and record_size.
-        let align = (cluster_size as usize).max(record_size);
-        let chunk_cap = ((8 * 1024 * 1024) / align).max(1) * align;
-        let mut io_buf = vec![0u8; chunk_cap];
-
-        let mut rec_idx = 0usize;
-        let mut carry: Vec<u8> = Vec::new();
         let mut preview_acc: Vec<u64> = Vec::new();
         let mut last_preview = Instant::now();
         let mut cached_subroot: Option<usize> = if rel_path.as_os_str().is_empty() {
@@ -863,114 +1072,47 @@ mod imp {
         }
         wake();
 
-        'extents: for (lcn, clusters) in extents {
+        for (index, piece) in pieces.iter().enumerate() {
             if progress.cancelled() {
                 return Err(MftError::Cancelled);
             }
-            let extent_offset = lcn.saturating_mul(cluster_size);
-            let mut remaining = clusters.saturating_mul(cluster_size);
-
-            // Seek to extent start.
-            let mut new_pos = 0i64;
-            // SAFETY: Valid volume handle.
-            if unsafe { SetFilePointerEx(handle.0, extent_offset as i64, &mut new_pos, FILE_BEGIN) }
-                == 0
-            {
-                return Err(MftError::Failed);
+            let buf = ahead.next().ok_or(MftError::Failed)?;
+            let mut end = piece.first_record;
+            let (mut chunk_files, mut chunk_dirs, mut chunk_bytes) = (0u64, 0u64, 0u64);
+            for record in buf.chunks_exact_mut(record_size).take(total_records - end) {
+                let (f, d, b) = table.parse_record(end, record);
+                chunk_files += f;
+                chunk_dirs += d;
+                chunk_bytes += b;
+                end += 1;
             }
 
-            while remaining > 0 && rec_idx < total_records {
-                if progress.cancelled() {
-                    return Err(MftError::Cancelled);
-                }
-                let to_read = (remaining as usize).min(io_buf.len());
-                // Ensure sector-aligned read size for raw volume handles.
-                let to_read = (to_read / align) * align;
-                if to_read == 0 {
-                    break;
-                }
+            progress.files.fetch_add(chunk_files, Relaxed);
+            progress.dirs.fetch_add(chunk_dirs, Relaxed);
+            progress.bytes.fetch_add(chunk_bytes, Relaxed);
+            let permille = ((index + 1) * 1000 / pieces.len()).clamp(1, 999) as u32;
+            progress.percent_permille.store(permille, Relaxed);
 
-                let mut bytes_read = 0u32;
-                // SAFETY: Valid handle and slice buffer of length `to_read`.
-                let ok = unsafe {
-                    ReadFile(
-                        handle.0,
-                        io_buf.as_mut_ptr() as *mut _,
-                        to_read as u32,
-                        &mut bytes_read,
-                        ptr::null_mut(),
+            // Emit a live progressive sunburst preview every ~200 ms while reading $MFT.
+            if last_preview.elapsed() >= std::time::Duration::from_millis(200) {
+                if cached_subroot.is_none() {
+                    cached_subroot = table.resolve_subroot(&rel_path);
+                }
+                if let Some(subroot) = cached_subroot
+                    && let Some(preview) = table.build_preview_tree(
+                        subroot,
+                        end,
+                        root.to_path_buf(),
+                        &mut preview_acc,
                     )
-                };
-                if ok == 0 || bytes_read == 0 {
-                    return Err(MftError::Failed);
+                    && let Ok(mut guard) = tree.write()
+                {
+                    guard.replace_from(preview);
                 }
-
-                let got = bytes_read as usize;
-                remaining = remaining.saturating_sub(got as u64);
-
-                let mut slice_start = 0usize;
-                if !carry.is_empty() {
-                    let need = record_size - carry.len();
-                    if got >= need {
-                        carry.extend_from_slice(&io_buf[..need]);
-                        let (f, d, b) = table.parse_record(rec_idx, &mut carry);
-                        rec_idx += 1;
-                        progress.files.fetch_add(f, Relaxed);
-                        progress.dirs.fetch_add(d, Relaxed);
-                        progress.bytes.fetch_add(b, Relaxed);
-                        carry.clear();
-                        slice_start = need;
-                    } else {
-                        carry.extend_from_slice(&io_buf[..got]);
-                        continue;
-                    }
-                }
-
-                let mut pos = slice_start;
-                let (mut chunk_files, mut chunk_dirs, mut chunk_bytes) = (0u64, 0u64, 0u64);
-                while pos + record_size <= got && rec_idx < total_records {
-                    let (f, d, b) = table.parse_record(rec_idx, &mut io_buf[pos..pos + record_size]);
-                    chunk_files += f;
-                    chunk_dirs += d;
-                    chunk_bytes += b;
-                    rec_idx += 1;
-                    pos += record_size;
-                }
-                if pos < got && rec_idx < total_records {
-                    carry.extend_from_slice(&io_buf[pos..got]);
-                }
-
-                progress.files.fetch_add(chunk_files, Relaxed);
-                progress.dirs.fetch_add(chunk_dirs, Relaxed);
-                progress.bytes.fetch_add(chunk_bytes, Relaxed);
-                let permille = ((rec_idx as u64 * 1000) / total_records.max(1) as u64).clamp(1, 999) as u32;
-                progress.percent_permille.store(permille, Relaxed);
-
-                // Emit a live progressive sunburst preview every ~200 ms while reading $MFT.
-                if last_preview.elapsed() >= std::time::Duration::from_millis(200) {
-                    if cached_subroot.is_none() {
-                        cached_subroot = table.resolve_subroot(&rel_path);
-                    }
-                    if let Some(subroot) = cached_subroot
-                        && let Some(preview) = table.build_preview_tree(
-                            subroot,
-                            rec_idx,
-                            root.to_path_buf(),
-                            &mut preview_acc,
-                        )
-                        && let Ok(mut guard) = tree.write()
-                    {
-                        guard.replace_from(preview);
-                    }
-                    last_preview = Instant::now();
-                    wake();
-                } else {
-                    progress.maybe_wake(started, wake);
-                }
-
-                if rec_idx >= total_records {
-                    break 'extents;
-                }
+                last_preview = Instant::now();
+                wake();
+            } else {
+                progress.maybe_wake(started, wake);
             }
         }
 
@@ -1024,7 +1166,10 @@ pub fn scan_mft(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::parser::{MFT_ROOT_RECORD, MftTable, apply_fixup, decode_data_runs};
+    use super::parser::{
+        AttrList, MFT_ROOT_RECORD, MftTable, Piece, apply_fixup, attr_list_records,
+        decode_data_runs, extract_attr_list, plan_pieces,
+    };
     use crate::tree::LiveTree;
 
     fn make_record(flags: u16, base_ref: u64, attrs: &[Vec<u8>]) -> Vec<u8> {
@@ -1101,6 +1246,62 @@ mod tests {
         // Run 2: len=0x08 (1 byte), off=-0x10 (1 byte signed 0xF0) -> (240, 8)
         let raw = [0x21u8, 0x10, 0x00, 0x01, 0x11, 0x08, 0xF0, 0x00];
         assert_eq!(decode_data_runs(&raw), vec![(256, 16), (240, 8)]);
+    }
+
+    #[test]
+    fn finds_every_mft_extension_record_wherever_the_list_is() {
+        let entry = |kind: u32, record: u64| {
+            let mut e = vec![0u8; 32];
+            e[0..4].copy_from_slice(&kind.to_le_bytes());
+            e[4..6].copy_from_slice(&32u16.to_le_bytes());
+            e[16..24].copy_from_slice(&(record | (1 << 48)).to_le_bytes());
+            e
+        };
+        let list = [entry(0x80, 0), entry(0x80, 40), entry(0xB0, 41), entry(0x80, 42), entry(0x80, 42)]
+            .concat();
+        assert_eq!(attr_list_records(&list), vec![40, 41, 42]);
+
+        let mut inline = vec![0u8; 24];
+        inline[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+        inline[4..8].copy_from_slice(&(24 + list.len() as u32).to_le_bytes());
+        inline[16..20].copy_from_slice(&(list.len() as u32).to_le_bytes());
+        inline[20..22].copy_from_slice(&24u16.to_le_bytes());
+        inline.extend_from_slice(&list);
+        assert_eq!(extract_attr_list(&make_record(1, 0, &[inline])), Some(AttrList::Inline(list)));
+
+        // A heavily fragmented table keeps its list outside the record.
+        let mut on_disk = vec![0u8; 72];
+        on_disk[0..4].copy_from_slice(&0x20u32.to_le_bytes());
+        on_disk[4..8].copy_from_slice(&72u32.to_le_bytes());
+        on_disk[8] = 1;
+        on_disk[32..34].copy_from_slice(&64u16.to_le_bytes());
+        on_disk[48..56].copy_from_slice(&5000u64.to_le_bytes());
+        on_disk[64..68].copy_from_slice(&[0x21, 0x02, 0x00, 0x01]);
+        assert_eq!(
+            extract_attr_list(&make_record(1, 0, &[on_disk])),
+            Some(AttrList::OnDisk(vec![(256, 2)], 5000))
+        );
+        assert_eq!(extract_attr_list(&make_record(1, 0, &[])), None);
+    }
+
+    #[test]
+    fn reads_the_whole_mft_except_its_unused_stretches() {
+        const MB: usize = 1 << 20;
+        // 5 MB of 1 KB records in two places; only the first and the last are in use.
+        let runs = [(100, 768), (9000, 512)];
+        let mut used = vec![0u8; 640];
+        used[0] = 1;
+        used[639] = 128;
+        assert_eq!(
+            plan_pieces(&runs, 4096, 1024, 5120, &used).unwrap(),
+            [
+                Piece { offset: 409_600, bytes: 2 * MB, first_record: 0 },
+                Piece { offset: 9000 * 4096, bytes: 2 * MB, first_record: 3072 },
+            ]
+        );
+        // Without the map everything is read; a table with a part missing is refused.
+        assert_eq!(plan_pieces(&runs, 4096, 1024, 5120, &[]).unwrap().len(), 3);
+        assert_eq!(plan_pieces(&runs, 4096, 1024, 5121, &used), None);
     }
 
     #[test]
